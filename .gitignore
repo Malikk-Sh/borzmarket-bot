@@ -21,3 +21,4 @@ build/
 *.db-wal
 *.db-shm
 art-code-vps*.tar.gz
+midas-server.json

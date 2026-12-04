@@ -17,7 +17,7 @@ cd /root/borzmarket-proxy/shopbot
 .venv/bin/python bot.py --help
 ```
 
-Команда `.venv/bin/python bot.py --check-telegram-proxies` проверяет настроенные прокси. Основной задаётся в `TELEGRAM_PROXY`, резервы — через запятую в `TELEGRAM_PROXY_FALLBACKS`. Каждый адрес с авторизацией содержит свои логин и пароль. Для этой функции есть `requirements-telegram-proxy.txt`. Прокси API Telegram и прокси Ozon/WB независимы.
+`.venv/bin/python -B bot.py --check-telegram-proxies` проверяет доступность каждого маршрута Telegram Bot API. Опциональные зависимости перечислены в `requirements-telegram-proxy.txt`. Рабочий порядок, настройки Xray, установка Webshare Backbone и команды для расследования сбоев описаны отдельно. [Соединение с Telegram на VPS](telegram-network.md)
 
 **Проверить доступ** в `/settings` проверяет текущий канал. Отдельный CLI `--check-channel` берёт стартовое значение `CHANNEL_ID` окружения. В случае «chat not found» сначала сопоставьте получателя в настройках, членство бота в канале и его право на публикацию. Проверка не требует отправки тестового поста.
 
