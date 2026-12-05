@@ -86,7 +86,9 @@ router = Router()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = {int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_IDS", ""))}
-CHANNEL_ID = parse_channel(os.getenv("CHANNEL_ID", ""))
+CONFIGURED_CHANNEL = os.getenv("CHANNEL_ID", "").strip()
+CONFIGURED_CHANNEL_ID = parse_channel(CONFIGURED_CHANNEL)
+CHANNEL_ID = CONFIGURED_CHANNEL_ID
 DB_PATH = Path(__file__).with_name("borzmarket.sqlite3")
 
 FETCHERS = {"wb": fetch_wb, "ozon": fetch_ozon}
@@ -297,7 +299,9 @@ def preview_text(draft: Draft) -> str:
     if draft.state == "sending":
         notes = "\n\n📤 Отправляю в канал…"
     elif draft.state == "queued" and draft.due_at is not None:
-        if destination_key(draft.destination) == destination_key(CHANNEL_ID):
+        if CHANNEL_ID is None:
+            notes = f"\n\n⏸ {publication_settings.CHANNEL_CONFIRMATION_REQUIRED}"
+        elif destination_key(draft.destination) == destination_key(CHANNEL_ID):
             notes = f"\n\n🕓 Запланировано на <b>{format_time(draft.due_at)}</b>"
         else:
             notes = "\n\n📌 Запись запланирована для прежнего канала. Выберите новое время публикации."
@@ -784,6 +788,8 @@ async def send_list(
         head = f"<b>🕓 Очередь</b> · {queued} · время по Москве"
         text = head + ("\n\nОткройте запись, чтобы перенести или отправить сразу." if entries
                        else "\n\nОчередь пуста. Готовый черновик можно поставить в очередь.")
+        if CHANNEL_ID is None:
+            text = f"{head}\n\n⏸ {publication_settings.CHANNEL_CONFIRMATION_REQUIRED}"
     else:
         head = f"<b>📝 Черновики</b> · {drafts}"
         text = head + ("\n\n🟢 готов к публикации · 🟡 нужно дополнить" if entries
@@ -796,6 +802,8 @@ async def show_home(bot: Bot, store: DraftStore, user_id: int, chat_id: int) -> 
     midnight = datetime.now(MOSCOW).replace(hour=0, minute=0, second=0, microsecond=0)
     posts, _, _ = store.history.statistics(CHANNEL_ID, int(midnight.timestamp()))
     text = ui.home_text(drafts, queued, format_time(next_due, short=True) if next_due else "", len(posts))
+    if CHANNEL_ID is None:
+        text += f"\n\n⏸ {publication_settings.CHANNEL_CONFIRMATION_REQUIRED}"
     await bot.send_message(chat_id, text.replace("BorzMarket", BRAND_NAME, 1), reply_markup=main_menu(drafts, queued), link_preview_options=NO_PREVIEW)
 
 
@@ -2226,12 +2234,12 @@ async def on_callback(cb: CallbackQuery, bot: Bot, store: DraftStore, fetch_slot
         return
 
     if name == "post" and draft.state in ("draft", "queued") and draft.ready:
-        if draft.state == "queued" and str(draft.destination).casefold() != str(CHANNEL_ID).casefold():
-            await cb.answer("Эта запись ждёт своего канала. Переключи канал в /settings.", show_alert=True)
-            return
         destination = CHANNEL_ID
         if destination is None:
-            await cb.answer("Выбери канал в /settings.", show_alert=True)
+            await cb.answer(publication_settings.CHANNEL_CONFIRMATION_REQUIRED, show_alert=True)
+            return
+        if draft.state == "queued" and destination_key(draft.destination) != destination_key(destination):
+            await cb.answer("Эта запись ждёт своего канала. Переключи канал в /settings.", show_alert=True)
             return
         with suppress(TelegramAPIError):
             await cb.answer("Отправляю…")
@@ -2300,7 +2308,7 @@ async def check_channel_cli() -> int:
     if not BOT_TOKEN:
         raise SystemExit("Задайте BOT_TOKEN в .env")
     async with create_bot() as bot:
-        ok, result = await check_channel(bot, CHANNEL_ID)
+        ok, result = await check_channel(bot, CONFIGURED_CHANNEL_ID)
     print(result)
     return 0 if ok else 1
 
@@ -2325,21 +2333,27 @@ async def main() -> None:
         raise SystemExit("Задайте BOT_TOKEN в .env")
     if not ADMIN_IDS:
         raise SystemExit("Задайте ADMIN_IDS в .env. Узнать свой ID можно командой /id.")
+    if CONFIGURED_CHANNEL and CONFIGURED_CHANNEL_ID is None:
+        raise SystemExit("Проверьте CHANNEL_ID в .env. Укажите @username, ссылку t.me или числовой ID канала.")
 
     bot = create_bot()
     store = DraftStore(DB_PATH)
     state.configure(DB_PATH)  # паузы источников и последние поля переживают перезапуск
     dp = Dispatcher()
-    publication_settings.init(store)
-    set_publication_channel(publication_settings.load_channel(store, CHANNEL_ID))
-    dp.include_router(publication_settings.make_router(
-        is_admin, lambda: CHANNEL_ID, set_publication_channel,
-        lambda user_id, chat_id: INPUTS.pop((user_id, chat_id), None), ui.REPLY_ACTIONS,
-    ))
-    dp.include_router(router)
     workers: list[asyncio.Task[None]] = []
     click_runner = None
     try:
+        publication_settings.init(store)
+        channel, binding = publication_settings.startup_channel(store, DB_PATH, bot.id, CONFIGURED_CHANNEL_ID)
+        set_publication_channel(channel)
+        if channel is None:
+            log.warning(publication_settings.CHANNEL_CONFIRMATION_REQUIRED)
+        dp.include_router(publication_settings.make_router(
+            is_admin, lambda: CHANNEL_ID, set_publication_channel,
+            lambda user_id, chat_id: INPUTS.pop((user_id, chat_id), None), ui.REPLY_ACTIONS,
+            configured_channel=CONFIGURED_CHANNEL_ID, binding=binding,
+        ))
+        dp.include_router(router)
         await bot.me()
         queue_slots()
         monitor = os.getenv("PRICE_MONITOR", "1") == "1"

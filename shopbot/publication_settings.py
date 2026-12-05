@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -14,6 +15,10 @@ from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageOriginChannel
 
 from delivery import parse_channel
+from history import destination_key
+
+
+CHANNEL_CONFIRMATION_REQUIRED = "Публикации приостановлены. Подтвердите канал в /settings."
 
 
 @dataclass(frozen=True)
@@ -34,9 +39,38 @@ def init(store):
     """)
 
 
-def load_channel(store, fallback_channel):
-    row = store.conn.execute("SELECT value FROM publication_preferences WHERE name = 'channel'").fetchone()
-    return parse_channel(row[0]) if row else fallback_channel
+def startup_channel(
+    store, database_path: Path, bot_id: int, configured_channel: int | str | None,
+) -> tuple[int | str | None, str]:
+    """Восстанавливает выбор только для подтверждённой установки."""
+    marker = database_path.with_suffix(".publication-id")
+    with store.conn:
+        store.conn.execute("BEGIN IMMEDIATE")
+        try:
+            installation_id = marker.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            installation_id = ""
+        if not installation_id:
+            installation_id = secrets.token_hex(16)
+            marker.write_text(installation_id + "\n", encoding="ascii")
+
+        binding = f"{installation_id}:{bot_id}:{destination_key(configured_channel)}"
+        preferences = dict(store.conn.execute(
+            "SELECT name, value FROM publication_preferences WHERE name IN ('channel', 'channel_binding')"
+        ))
+        if preferences.get("channel_binding") == binding:
+            saved = preferences.get("channel")
+            return (parse_channel(saved) if saved is not None else configured_channel), binding
+
+        queued = store.conn.execute(
+            "SELECT 1 FROM drafts WHERE state IN ('queued', 'sending') LIMIT 1"
+        ).fetchone()
+        if preferences or queued:
+            return None, binding
+
+        if configured_channel is not None:
+            write(store.conn, "channel_binding", binding)
+        return configured_channel, binding
 
 
 def write(db, key, value):
@@ -105,11 +139,12 @@ async def verify(bot, destination):
     return as_channel(chat)
 
 
-def switch(store, channel, previous):
+def switch(store, channel, previous, binding):
     """Закрепляет подтверждённый канал по ID. Очередь остаётся разделённой по каналам."""
     with store.conn:
         remember(store.conn, channel)
         write(store.conn, "channel", str(channel.id))
+        write(store.conn, "channel_binding", binding)
         # Старая очередь могла хранить публичный адрес вместо ID. Меняем только
         # адрес только что подтверждённого канала, чтобы его записи не пропали.
         if channel.username:
@@ -130,7 +165,7 @@ def markup(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def make_router(is_admin, active_channel, set_channel, clear_editor, navigation_words):
+def make_router(is_admin, active_channel, set_channel, clear_editor, navigation_words, *, configured_channel, binding):
     panel = Router(name="publication-settings")
     waiting = {}
     confirmations = {}
@@ -157,6 +192,8 @@ def make_router(is_admin, active_channel, set_channel, clear_editor, navigation_
         rows = [
             [button("✏️ Ввести канал", "input"), button("🔎 Проверить доступ", "check")],
         ]
+        if destination is None and configured_channel is not None:
+            rows.append([button(f"Подтвердить {configured_channel} из .env", "configured")])
         for item in channels(store)[:8]:
             suffix = f"@{item.username}" if item.username else str(item.id)
             rows.append([button(f"{item.title[:35]} · {suffix}", f"pick:{item.id}")])
@@ -166,9 +203,10 @@ def make_router(is_admin, active_channel, set_channel, clear_editor, navigation_
             [button(f"{indicator} Показывать название на коллажах", f"headings:{next_action}")],
             [InlineKeyboardButton(text="‹ Меню", callback_data="bm:home")],
         ])
+        queue_status = ("Публикации приостановлены до подтверждения канала." if destination is None else
+                        "Очередь закреплена за каналами. Публикуется очередь выбранного канала.")
         text = (f"<b>⚙️ Настройки</b>\n\nКанал: {current}\n\n"
-                "У отдельной подборки выбор можно изменить в черновике.\n\n"
-                "Очередь закреплена за каналами. Публикуется очередь выбранного канала.")
+                f"У отдельной подборки выбор можно изменить в черновике.\n\n{queue_status}")
         return text, markup(rows)
 
     async def show(bot, chat_id, store, *, message_id=None):
@@ -200,7 +238,8 @@ def make_router(is_admin, active_channel, set_channel, clear_editor, navigation_
             remember(store.conn, channel)
         confirmations[user_id] = (nonce, channel, record[2], record[3])
         waiting.pop(user_id, None)
-        await bot.send_message(chat_id, f"Выбрать канал {describe(channel)}?",
+        await bot.send_message(chat_id, f"Выбрать канал {describe(channel)}?\n\n"
+                               "Просроченные записи для этого канала могут опубликоваться сразу.",
                                reply_markup=markup([[button("✅ Сделать активным", "set:" + nonce)],
                                                     [button("‹ Настройки", "open")]]))
 
@@ -261,6 +300,8 @@ def make_router(is_admin, active_channel, set_channel, clear_editor, navigation_
             )
         elif action == "pick" and value.lstrip("-").isdigit():
             await candidate(bot, store, user_id, chat_id, int(value))
+        elif action == "configured" and active_channel() is None and configured_channel is not None:
+            await candidate(bot, store, user_id, chat_id, configured_channel)
         elif action == "set":
             record = confirmations.get(user_id)
             if not record or record[0] != value or record[1] is None or record[3] < time.monotonic():
@@ -271,7 +312,7 @@ def make_router(is_admin, active_channel, set_channel, clear_editor, navigation_
                 previous = active_channel()
                 if confirmations.get(user_id) != record or previous != record[2]:
                     raise ValueError("Настройка изменилась. Выбери канал заново.")
-                switch(store, channel, previous)
+                switch(store, channel, previous, binding)
                 set_channel(channel.id)
             except (ValueError, sqlite3.Error) as exc:
                 await bot.send_message(chat_id, str(exc) if isinstance(exc, ValueError) else "Не удалось сохранить настройки.")
