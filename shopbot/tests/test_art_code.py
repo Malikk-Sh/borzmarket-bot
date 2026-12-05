@@ -1,4 +1,5 @@
 """Public behavior of ART_CODE_WB, with no Telegram or paid parser requests."""
+import asyncio
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -6,7 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import time
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
@@ -15,6 +16,7 @@ import bot
 import publication_settings as settings
 from card import Product
 from collage import collage_heading, post_caption, post_photo
+from delivery import run_queue
 from drafts import DraftItem, DraftStore
 
 
@@ -70,21 +72,107 @@ class ChannelEditor(unittest.IsolatedAsyncioTestCase):
     def test_destination_persists_and_due_queue_is_scoped(self):
         channel = settings.Channel(-1000000000001, "Тестовый канал", "example_test")
         another = -1000000000002
+        active, binding = settings.startup_channel(self.store, self.database, 123, another)
+        self.assertEqual(active, another)
         due = int(time.time()) + 60
         self.assertTrue(self.store.schedule(self.draft, due, another))
-        settings.switch(self.store, channel, another)
+        settings.switch(self.store, channel, another, binding)
         self.assertFalse(hasattr(bot, "AUTO_POST"))
         self.assertIsNone(self.store.next_due(due + 1, channel.id))
         self.assertEqual(self.store.next_due(due + 1, another).id, self.draft.id)
         reopened = DraftStore(self.database)
         try:
-            self.assertEqual(settings.load_channel(reopened, None), channel.id)
+            for bot_id, configured, expected in (
+                (123, another, channel.id), (456, another, None), (123, "@new_test", None),
+            ):
+                with self.subTest(bot_id=bot_id, configured=configured):
+                    active, _ = settings.startup_channel(reopened, self.database, bot_id, configured)
+                    self.assertEqual(active, expected)
         finally:
             reopened.close()
 
+    async def test_copied_queue_waits_for_confirmation_and_stays_with_its_channel(self):
+        production = settings.Channel(-1000000000002, "Основной канал", "production")
+        test = settings.Channel(-1000000000001, "Тестовый канал", "example_test")
+        _, binding = settings.startup_channel(self.store, self.database, 123, production.id)
+        settings.switch(self.store, production, production.id, binding)
+        self.assertTrue(self.store.schedule(self.store.get(self.draft.id), int(time.time()) + 60, production.id))
+        with self.store.conn:
+            self.store.conn.execute("UPDATE drafts SET due_at = ?", (int(time.time()) - 60,))
+
+        copy_path = self.database.with_name("copy.sqlite3")
+        copied = DraftStore(copy_path)
+        self.addCleanup(copied.close)
+        self.store.conn.backup(copied.conn)
+        previous, _ = settings.startup_channel(copied, copy_path, 123, production.id)
+        self.assertIsNone(previous, "копия одной SQLite должна быть безопасна даже с прежним .env")
+        active, new_binding = settings.startup_channel(copied, copy_path, 456, test.id)
+        self.assertIsNone(active)
+        api = AsyncMock()
+        for channel in (None, test):
+            if channel:
+                settings.switch(copied, channel, active, new_binding)
+                active, _ = settings.startup_channel(copied, copy_path, 456, test.id)
+                self.assertEqual(active, test.id)
+            with patch("delivery.publish", new_callable=AsyncMock, side_effect=asyncio.CancelledError) as publish:
+                with patch("delivery.asyncio.sleep", side_effect=asyncio.CancelledError):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await run_queue(api, copied, lambda: active)
+                publish.assert_not_awaited()
+            self.assertEqual(copied.next_due(int(time.time()), production.id).id, self.draft.id)
+        api.send_photo.assert_not_awaited()
+
+        test_draft = copied.create(1, 2, (self.item,))
+        self.assertTrue(copied.schedule(test_draft, int(time.time()) + 60, test.id))
+        with copied.conn:
+            copied.conn.execute("UPDATE drafts SET due_at = ? WHERE id = ?", (int(time.time()), test_draft.id))
+        with patch("delivery.publish", new_callable=AsyncMock, side_effect=asyncio.CancelledError) as publish:
+            with self.assertRaises(asyncio.CancelledError):
+                await run_queue(api, copied, lambda: active)
+            publish.assert_awaited_once_with(api, copied, copied.get(test_draft.id), test.id)
+
+    def test_first_start_with_legacy_settings_does_not_adopt_them(self):
+        channel = -1000000000002
+        self.assertTrue(self.store.schedule(self.draft, int(time.time()) + 60, channel))
+        active, _ = settings.startup_channel(self.store, self.database, 123, channel)
+        self.assertIsNone(active)
+        with self.store.conn:
+            settings.write(self.store.conn, "channel", str(channel))
+        active, _ = settings.startup_channel(self.store, self.database, 123, channel)
+        self.assertIsNone(active)
+
+    async def test_settings_confirms_configured_channel_before_enabling_queue(self):
+        test = settings.Channel(-1000000000001, "Тестовый канал", "example_test")
+        with self.store.conn:
+            settings.write(self.store.conn, "channel", "@production")
+        active, binding = settings.startup_channel(self.store, self.database, 123, test.id)
+
+        def set_active(value):
+            nonlocal active
+            active = value
+
+        panel = settings.make_router(lambda uid: uid == 1, lambda: active, set_active,
+                                     lambda *_: None, (), configured_channel=test.id, binding=binding)
+        handle = panel.callback_query.handlers[0].callback
+        api = AsyncMock()
+        api.get_chat.return_value = SimpleNamespace(type="channel", id=test.id, title=test.title, username=test.username)
+        api.get_chat_member.return_value = SimpleNamespace(status="administrator", can_post_messages=True)
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=1), answer=AsyncMock(), data="pub:configured",
+            message=SimpleNamespace(chat=SimpleNamespace(id=2, type="private"), message_id=42),
+        )
+        await handle(callback, api, self.store)
+        self.assertIsNone(active)
+        self.assertIn("могут опубликоваться сразу", api.send_message.await_args.args[1])
+        confirmation = api.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        callback.data = confirmation.callback_data
+        await handle(callback, api, self.store)
+        self.assertEqual(active, test.id)
+        self.assertEqual(settings.startup_channel(self.store, self.database, 123, test.id)[0], test.id)
+
     async def test_heading_toggle_edits_same_message(self):
         panel = settings.make_router(lambda uid: uid == 1, lambda: None, lambda _: None,
-                                     lambda *_: None, ())
+                                     lambda *_: None, (), configured_channel=None, binding="test-binding")
         handle = panel.callback_query.handlers[0].callback
         api = AsyncMock()
         callback = SimpleNamespace(

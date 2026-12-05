@@ -11,7 +11,7 @@ Telegram-бот помогает администратору собрать к�
 | [Соединение с Telegram на VPS](docs/telegram-network.md) | Webshare Backbone, Midas через Xray, диагностика и восстановление |
 | [Происхождение исходников](docs/source.md) | Версия, состав снимка и связь с предыдущими ветками |
 
-Рабочая версия бота — **10.0.28**. На VPS выбран Webshare Backbone для Telegram Bot API и Midas через локальный Xray как резерв. Инструменты настройки находятся в `ops/` и `shopbot/tools/`. [Инструкция по прокси](docs/telegram-network.md)
+Версия исходников — **10.0.29**. На VPS выбран Webshare Backbone для Telegram Bot API и Midas через локальный Xray как резерв. Инструменты настройки находятся в `ops/` и `shopbot/tools/`. [Инструкция по прокси](docs/telegram-network.md)
 
 Локальная проверка из корня репозитория:
 

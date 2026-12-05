@@ -18,7 +18,7 @@ from card import fmt_price, short_text
 from diagnostics import Event
 import state
 
-VERSION = "10.0.28"
+VERSION = "10.0.29"
 MOSCOW = timezone(timedelta(hours=3))
 APIFY_PENDING = "Apify ещё собирает карточку"
 
