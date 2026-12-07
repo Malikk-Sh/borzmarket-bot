@@ -25,6 +25,7 @@ from pathlib import Path
 import httpx
 
 from card import ParseError, Product, fmt_price, parse_price, with_article_price
+from runtime_diagnostics import stage
 from diagnostics import capture, capture_events, event, step
 from history import product_key
 from links import normalize_references, product_link
@@ -128,7 +129,8 @@ async def fetch_product(value, *, direct_only=False, allow_paid=True, fresh=Fals
                 product.trace = list(events)
                 return product
             return run()
-        result = await load() if fresh else await net.once(key, load)
+        with stage(f"import.{market}.storefront"):
+            result = await load() if fresh else await net.once(key, load)
         result = copy.copy(result)
         result.trace = list(result.trace)
         remember(result)
@@ -176,7 +178,8 @@ async def supplement_wb(products, *, background=False):
         indexes = positions[start:start + wbcon.DEMO_BATCH]
         with capture_events() as events:
             try:
-                quotes = await wbcon.lookup_batch([pending[i] for i in indexes], background=background)
+                with stage("import.wbcon.wb"):
+                    quotes = await wbcon.lookup_batch([pending[i] for i in indexes], background=background)
             except ParseError as error:
                 quotes = None
                 failure = str(error)
@@ -261,7 +264,8 @@ async def supplement_one(product, *, allow_paid, background, retry_apify=False, 
             break
         with capture_events() as events:
             try:
-                extra = await lookup(product)
+                with stage(f"import.{label.lower()}.{product.marketplace}"):
+                    extra = await lookup(product)
                 failure = None
             except ParseError as error:
                 extra, failure = None, error

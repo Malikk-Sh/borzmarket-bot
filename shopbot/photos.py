@@ -17,6 +17,7 @@ from PIL import Image, ImageOps
 
 from card import Product
 from diagnostics import event, step
+from runtime_diagnostics import stage
 from links import IMAGE_DOMAINS, LinkError, get_allowed
 
 log = logging.getLogger("shopbot.photos")
@@ -62,7 +63,8 @@ async def download_jpeg(
                 for variant in image_variants(url):
                     started = time.perf_counter()
                     try:
-                        response = await get_allowed(client, variant, IMAGE_DOMAINS[product.marketplace])
+                        with stage("photo.download"):
+                            response = await get_allowed(client, variant, IMAGE_DOMAINS[product.marketplace])
                         step(f"Фото {index+1}", f"HTTP {response.status_code}")
                         ms = int((time.perf_counter() - started) * 1000)
                         if response.status_code == 200 and response.content:

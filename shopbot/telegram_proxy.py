@@ -12,6 +12,8 @@ from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import GetChat, GetChatMember, GetFile, GetMe, GetUpdates
 
+from runtime_diagnostics import proxy_failure
+
 
 log = logging.getLogger("shopbot.telegram_proxy")
 RETRY_DELAY = 30
@@ -82,6 +84,7 @@ class ProxySession(BaseSession):
             try:
                 result = await self._sessions[index].make_request(bot, method, timeout=timeout)
             except self._transport_errors as error:
+                proxy_failure(method.__api_method__, index + 1, error)
                 self._failed(index)
                 before_send = isinstance(error, self._pre_connect)
                 if isinstance(error, TelegramNetworkError):
@@ -106,7 +109,8 @@ class ProxySession(BaseSession):
                     yield chunk
             except ClientResponseError as error:
                 raise OSError(f"Telegram отклонил загрузку файла (HTTP {error.status}).") from None
-            except self._transport_errors:
+            except self._transport_errors as error:
+                proxy_failure("downloadFile", index + 1, error)
                 self._failed(index)
                 if started:
                     raise OSError("Загрузка файла Telegram прервалась.") from None

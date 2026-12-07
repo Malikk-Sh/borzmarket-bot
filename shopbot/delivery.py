@@ -26,6 +26,7 @@ from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboar
 from collage import post_caption, post_photo
 from drafts import Draft, DraftStore
 from history import Receipt
+from runtime_diagnostics import stage
 from outbound import outgoing_links, reaction_keyboard
 
 log = logging.getLogger("shopbot.delivery")
@@ -133,7 +134,8 @@ async def publish(
         return "Запись уже обработана. Откройте /drafts или /queue.", None
 
     try:
-        photo = await asyncio.to_thread(post_photo, draft, show_heading=store.collage_headings_enabled())
+        with stage("publish.collage"):
+            photo = await asyncio.to_thread(post_photo, draft, show_heading=store.collage_headings_enabled())
         if not photo:
             raise ValueError("no photo")
         caption = post_caption(draft, urls, public=True)
@@ -189,7 +191,8 @@ async def publish(
         post.chat.id, f"@{username.lower()}" if username else "",
         post.message_id, post.get_url() or "", int(post.date.timestamp()),
     )
-    store.finish(draft, "sent", receipt=receipt)
+    with stage("sqlite.confirm_publication"):
+        store.finish(draft, "sent", receipt=receipt)
     return "✅ Опубликовано в канале.", published_keyboard(post)
 
 
@@ -201,7 +204,8 @@ async def run_queue(bot: Bot, store: DraftStore, destination: int | str | None) 
             target = destination() if callable(destination) else destination
             draft = store.next_due(now, target) if target is not None else None
             if draft is not None:
-                text, markup = await publish(bot, store, draft, target)
+                with stage("queue.publish"):
+                    text, markup = await publish(bot, store, draft, target)
                 try:
                     await bot.send_message(draft.chat_id, text, reply_markup=markup)
                 except TelegramAPIError:

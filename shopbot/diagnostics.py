@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+from runtime_diagnostics import source_result
+
 _active = ContextVar("import_trace", default=None)
 _events = ContextVar("import_events", default=None)
 
@@ -66,6 +68,7 @@ def step(label, result):
 
 def event(source: str, outcome: str, **details) -> Event:
     record = Event(source, outcome, **details)
+    source_result(source, outcome, record.http, record.ms)
     events = _events.get()
     if events is not None:
         events.append(record)
