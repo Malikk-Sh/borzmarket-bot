@@ -18,6 +18,7 @@ from card import fmt_price
 from drafts import Draft, DraftItem, DraftStore
 from history import Watch, product_key, source_class
 from links import LinkError
+from runtime_diagnostics import stage
 
 log = logging.getLogger("shopbot.monitor")
 
@@ -113,7 +114,8 @@ async def run_price_watch(
             watch = store.history.claim_watch(int(time.time()))
             if watch is not None:
                 if watch.owner_id in admins:
-                    await check_price(bot, store, watch, threshold, fetch, preview, slots)
+                    with stage("monitor.check_price"):
+                        await check_price(bot, store, watch, threshold, fetch, preview, slots)
                 await asyncio.sleep(2)
                 continue
         except Exception as error:

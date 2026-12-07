@@ -57,6 +57,7 @@ from links import (IMAGE_DOMAINS, LinkError, article_url, extract_urls, get_allo
                    normalize_references, parse_article, product_link)
 from photos import IMAGE_HEADERS, convert_to_jpeg, download_jpeg, image_variants
 import net
+from runtime_diagnostics import RuntimeDiagnostics, fetch_slot, poll_summary, stage, trace_handler
 from diagnostics import capture, capture_events, event, step
 from report import field_gaps
 from screenshot_price import recognize
@@ -341,7 +342,7 @@ async def retrieve_item(
     market: str, url: str, slots: asyncio.Semaphore, *, need_photo: bool = True, direct_only: bool = False,
     allow_paid: bool = True, fresh: bool = False, background: bool = False, retry_apify: bool = False,
 ) -> tuple[DraftItem, str]:
-    async with slots:
+    async with fetch_slot(slots):
         with capture_events() as failed_events:
             try:
                 request = fetch_product(url, direct_only=direct_only, allow_paid=allow_paid, fresh=fresh,
@@ -391,11 +392,12 @@ async def retrieve_links(links, slots, *, fresh=False, retry_apify=False, saved_
     counts = IMPORT_COUNTS.get()
     wb_links = [str(url) for market, url in links if market == "wb"]
     if len(wb_links) > 1:
-        async with slots:
-            await prefetch_many(wb_links, fresh=fresh)
+        async with fetch_slot(slots):
+            with stage("import.wb.prefetch"):
+                await prefetch_many(wb_links, fresh=fresh)
 
     async def load_photo(item, indices=None):
-        async with slots:
+        async with fetch_slot(slots):
             request = download_jpeg(item.product) if indices is None else download_jpeg(item.product, indices)
             return await asyncio.wait_for(request, timeout=18)
 
@@ -436,7 +438,7 @@ async def retrieve_links(links, slots, *, fresh=False, retry_apify=False, saved_
         item, _ = responses[position]
         product = item.product
         candidates.append(replace(product, image_urls=[]) if not item.photo and product.image_urls else product)
-    async with slots:
+    async with fetch_slot(slots):
         updated = await supplement_wb(candidates)
 
     async def finish_item(i, product):
@@ -493,7 +495,8 @@ async def apply_previews(items: list[DraftItem], message: Message, links: list[t
             or not any(item.product.provisional_title or not item.product.title.strip() or not item.photo for item in items)):
         return
     with capture_events() as events:
-        preview = await tg_preview.fetch(message_id)
+        with stage("import.telegram_preview"):
+            preview = await tg_preview.fetch(message_id)
     if preview is None:
         return
     try:
@@ -570,7 +573,8 @@ def nearest_slot(store: DraftStore, draft: Draft) -> int | None:
 
 async def show_preview(bot: Bot, store: DraftStore, draft: Draft) -> None:
     try:
-        photo = await asyncio.to_thread(post_photo, draft, show_heading=store.collage_headings_enabled())
+        with stage("preview.collage"):
+            photo = await asyncio.to_thread(post_photo, draft, show_heading=store.collage_headings_enabled())
     except (OSError, ValueError, Image.DecompressionBombError):
         photo = None
     bound = await send_view(bot, store, draft, preview_text(draft), preview_keyboard(draft, nearest_slot(store, draft)), photo)
@@ -1049,8 +1053,9 @@ def paused_until(product: Product, missing: tuple[str, ...]) -> float | None:
 
 
 async def wbcon_item(item, slots):
-    async with slots:
-        candidate = await wbcon.lookup(item.product)
+    async with fetch_slot(slots):
+        with stage("import.wbcon.manual"):
+            candidate = await wbcon.lookup(item.product)
         photo, position = None, None
         if not item.photo and candidate.image_urls:
             try:
@@ -1070,7 +1075,8 @@ async def retry_wbcon_item(bot, store, draft, index, slots):
             raise
     await bot.send_message(draft.chat_id, f"WBCON на паузе. Сделаю один повтор "
                            f"после {report.moscow(until)} МСК, если черновик не изменится.")
-    await asyncio.sleep(max(0, until - time.time()) + 1)
+    with stage("import.wbcon.cooldown"):
+        await asyncio.sleep(max(0, until - time.time()) + 1)
     current = store.get(draft.id)
     if not current or current.state != "draft" or current.revision != draft.revision:
         return None
@@ -1400,7 +1406,7 @@ async def diagnose(value, slots):
         paused = "\n".join(f"⏸ {report.SOURCE_NAMES.get(k, k)} — пауза до {report.moscow(v[0])} МСК"
                             for k, v in sorted(pauses.items()))
         return (f"<b>🩺 Диагностика {BRAND_NAME} v{report.VERSION}</b>\n" + "\n".join(settings) + "\n" + net.describe()
-                + ("\n" + paused if paused else "") + "\n\n"
+                + poll_summary() + ("\n" + paused if paused else "") + "\n\n"
                 "Отправьте /diag и ссылку из приложения, либо <code>/diag ozon:1526882900</code> "
                 "или <code>/diag wb:866768707</code>.")
     try:
@@ -1508,7 +1514,7 @@ async def on_saved_page(message: Message, bot: Bot, store: DraftStore, fetch_slo
         await message.answer("Для импорта нужен HTML-файл размером до 8 МБ.")
         return
     try:
-        async with fetch_slots:
+        async with fetch_slot(fetch_slots):
             data = io.BytesIO()
             await bot.download(message.document.file_id, destination=data)
             markup = data.getvalue().decode("utf-8-sig")
@@ -1892,7 +1898,8 @@ async def collect_links(
             except ParseError as error:
                 supplied = True
                 invalid.append(html.escape(str(error)))
-        draft = store.create(owner, message.chat.id, tuple(items))
+        with stage("sqlite.create_draft"):
+            draft = store.create(owner, message.chat.id, tuple(items))
         duplicate = duplicate_note(store, [item.product for item in items]) or early
         external_price = any(item.product.price_source in FALLBACK_SOURCES for item in items)
 
@@ -2336,10 +2343,18 @@ async def main() -> None:
     if CONFIGURED_CHANNEL and CONFIGURED_CHANNEL_ID is None:
         raise SystemExit("Проверьте CHANNEL_ID в .env. Укажите @username, ссылку t.me или числовой ID канала.")
 
+    with RuntimeDiagnostics().running() as diagnostics:
+        await run_bot(diagnostics)
+
+
+async def run_bot(diagnostics: RuntimeDiagnostics) -> None:
     bot = create_bot()
+    bot.session.middleware(diagnostics.telegram_request)
     store = DraftStore(DB_PATH)
     state.configure(DB_PATH)  # паузы источников и последние поля переживают перезапуск
     dp = Dispatcher()
+    for observer in (dp.message, dp.callback_query, dp.my_chat_member):
+        observer.middleware(trace_handler)
     workers: list[asyncio.Task[None]] = []
     click_runner = None
     try:

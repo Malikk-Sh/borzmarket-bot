@@ -13,6 +13,7 @@ from pathlib import Path
 from branding import COLLECTION_HEADING, HIDDEN_COLLECTION_HEADING, collection_heading
 from card import PROVISIONAL_TITLE, Product
 from history import History, Receipt, Watch, destination_key
+from runtime_diagnostics import publication_result
 
 SEND_LEASE = 180
 MAX_ITEMS = 6
@@ -468,6 +469,8 @@ class DraftStore:
                 """, (outcome, error, retry_at, int(time.time()), *owner)).rowcount
                 if changed:
                     self.history.stop_attempt(draft.id, outcome == "uncertain")
+        if changed:
+            publication_result(outcome)
 
     def recover_expired(self, now: int) -> None:
         with self.conn:

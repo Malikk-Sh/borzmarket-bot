@@ -16,8 +16,9 @@ import bot
 import publication_settings as settings
 from card import Product
 from collage import collage_heading, post_caption, post_photo
-from delivery import run_queue
+from delivery import SEND_UNKNOWN, publish, run_queue
 from drafts import DraftItem, DraftStore
+import runtime_diagnostics as runtime
 
 
 class ChannelEditor(unittest.IsolatedAsyncioTestCase):
@@ -130,6 +131,17 @@ class ChannelEditor(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await run_queue(api, copied, lambda: active)
             publish.assert_awaited_once_with(api, copied, copied.get(test_draft.id), test.id)
+
+    async def test_runtime_reports_persisted_uncertain_delivery(self):
+        api = AsyncMock()
+        api.send_photo.side_effect = TimeoutError("private-address")
+        with self.assertLogs(runtime.log, "INFO") as journal, runtime.RuntimeDiagnostics().running(), \
+                runtime.stage("queue.publish"), patch("delivery.post_photo", return_value=b"photo"):
+            text, _ = await publish(api, self.store, self.draft, -1000000000001)
+        self.assertEqual(text, SEND_UNKNOWN)
+        self.assertEqual(self.store.get(self.draft.id).state, "uncertain")
+        self.assertTrue(any("event=delivery" in line and "outcome=uncertain" in line for line in journal.output))
+        api.send_photo.assert_awaited_once()
 
     def test_first_start_with_legacy_settings_does_not_adopt_them(self):
         channel = -1000000000002
